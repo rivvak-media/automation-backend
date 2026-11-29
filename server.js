@@ -7544,6 +7544,15 @@ function createServer(options = {}) {
           return;
         }
 
+        if (method === 'POST' && pathname === '/api/admin/ops/warm-previews/sync') {
+          const { data } = await readRequestBody(req);
+          const leadsMap = (data && typeof data.leads === 'object' && data.leads) ? data.leads : data;
+          const result = opsEngine.syncWarmPreviews(store, leadsMap || {}, 'owner');
+          await saveStore(storePath, store, env);
+          sendJson(res, 200, result);
+          return;
+        }
+
         if (method === 'GET' && pathname === '/api/admin/vapi/calls') {
           const limit = queryParams.limit ? Number(queryParams.limit) : 25;
           const staleMinutes = queryParams.staleMinutes ? Number(queryParams.staleMinutes) : 20;

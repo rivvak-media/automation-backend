@@ -1,13 +1,13 @@
 /**
- * Rivvak Media — Operations Dashboard & Daily Ops Engine (Zero-Dependency CommonJS)
+ * Rivvak Media - Operations Dashboard & Daily Ops Engine (Zero-Dependency CommonJS)
  *
  * Covers:
  * - Real read-only Vapi calls + POST /webhooks/vapi state transitions & stale reconciliation
  * - Real read-only PrivateEmail IMAP INBOX + Sent feed with deduplication & unmatched review bucket
- * - Allowlisted job queue (pause/resume/cancel/retry — never arbitrary shell or OS kill)
+ * - Allowlisted job queue (pause/resume/cancel/retry - never arbitrary shell or OS kill)
  * - Lightweight site reviewer (local Python runner or built-in Node HTTP/DOM reviewer, 390/768/1440)
  * - Privacy-safe PC telemetry ingest/read
- * - Separate per-property Google Performance (GSC, GA4, GBP — never merged into invented score)
+ * - Separate per-property Google Performance (GSC, GA4, GBP - never merged into invented score)
  * - Idempotent shared Approval Ledger (Dashboard + Discord APPROVE <id>)
  * - Evidence Matrix, Demo Library (verified shareReady gate), Integration Connection Matrix
  */
@@ -49,7 +49,7 @@ const FLAGSHIP_DEMOS = [
   { id: 'demo-clothes', label: 'CIEL Apparel', slug: 'clothes', url: 'https://rivvak.com/demo/clothes', environment: 'PRODUCTION', category: 'Showcase', clientSlug: 'carleen-ligozio' },
   { id: 'demo-cars', label: 'MIRRORLINE Auto Detailing', slug: 'cars', url: 'https://rivvak.com/demo/cars', environment: 'PRODUCTION', category: 'Showcase', clientSlug: null },
   { id: 'demo-construction', label: 'TIDEWATER Construction', slug: 'construction', url: 'https://rivvak.com/demo/construction', environment: 'PRODUCTION', category: 'Showcase', clientSlug: null },
-  { id: 'demo-gym', label: 'Clean Results — House of Fitness', slug: 'gym', url: 'https://rivvak.com/demo/gym', environment: 'PRIVATE PREVIEW', category: 'Customer Site', clientSlug: 'clean-results' },
+  { id: 'demo-gym', label: 'Clean Results - House of Fitness', slug: 'gym', url: 'https://rivvak.com/demo/gym', environment: 'PRIVATE PREVIEW', category: 'Customer Site', clientSlug: 'clean-results' },
   { id: 'demo-pool', label: 'Blue Diamond Pools', slug: 'pool', url: 'https://rivvak.com/demo/pool', environment: 'PRIVATE PREVIEW', category: 'Customer Site', clientSlug: 'blue-diamond-pools' },
 ];
 
@@ -146,10 +146,13 @@ function ensureOpsStore(store) {
   if (!Array.isArray(ops.releaseAnnotations)) {
     ops.releaseAnnotations = [
       { id: 'rel_v2', date: '2026-11-25', property: 'rivvak.com', label: 'Automation Backend v2.0 + First-Hour Client Onboarding' },
-      { id: 'rel_ops_rebuild', date: nowIso().slice(0, 10), property: 'rivvak.com', label: 'Rivvak Master Rebuild — 8-Tab Operations Dashboard & Daily Ops' },
+      { id: 'rel_ops_rebuild', date: nowIso().slice(0, 10), property: 'rivvak.com', label: 'Rivvak Master Rebuild - 8-Tab Operations Dashboard & Daily Ops' },
     ];
   }
   if (!Array.isArray(ops.dncList)) ops.dncList = [];
+  if (!ops.warmPreviews || typeof ops.warmPreviews !== 'object' || Array.isArray(ops.warmPreviews)) {
+    ops.warmPreviews = {};
+  }
   return ops;
 }
 
@@ -737,14 +740,53 @@ function extractAddrLower(raw) {
   return m ? m[0].toLowerCase() : '';
 }
 
-function loadWarmPreviewsSafe() {
+function loadWarmPreviewsSafe(store = null) {
+  const merged = {};
   try {
-    if (!fs.existsSync(WARM_PREVIEWS_PATH)) return {};
-    const raw = JSON.parse(fs.readFileSync(WARM_PREVIEWS_PATH, 'utf8'));
-    return (raw && typeof raw.leads === 'object' && raw.leads) ? raw.leads : {};
-  } catch (_) {
-    return {};
+    if (fs.existsSync(WARM_PREVIEWS_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(WARM_PREVIEWS_PATH, 'utf8'));
+      if (raw && typeof raw.leads === 'object' && raw.leads) {
+        Object.assign(merged, raw.leads);
+      }
+    }
+  } catch (_) {}
+  const stored = store?.ops?.warmPreviews;
+  if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
+    for (const [slug, rec] of Object.entries(stored)) {
+      if (rec && typeof rec === 'object') merged[slug] = rec;
+    }
   }
+  return merged;
+}
+
+function syncWarmPreviews(store, leadsMap = {}, actor = 'owner') {
+  const ops = ensureOpsStore(store);
+  let synced = 0;
+  for (const [slug, rec] of Object.entries(leadsMap || {})) {
+    if (!slug || !rec || typeof rec !== 'object') continue;
+    ops.warmPreviews[slug] = {
+      slug,
+      business_name: String(rec.business_name || slug),
+      recipient: String(rec.recipient || ''),
+      demo_url: String(rec.demo_url || ''),
+      kind: String(rec.kind || 'warm_preview'),
+      status: String(rec.status || 'sent'),
+      sent_at: String(rec.sent_at || ''),
+      sent_uid: String(rec.sent_uid || ''),
+      nov28_updated_fixes_sent_at: String(rec.nov28_updated_fixes_sent_at || ''),
+      nov28_updated_fixes_uid: String(rec.nov28_updated_fixes_uid || ''),
+      nov28_followup_call_sent_at: String(rec.nov28_followup_call_sent_at || ''),
+    };
+    synced++;
+  }
+  appendAudit(store, {
+    actor,
+    channel: 'api',
+    action: 'warm_previews_synced',
+    target: 'ops.warmPreviews',
+    summary: `Synced ${synced} verified warm preview record(s) into persistent store`,
+  });
+  return { ok: true, synced, total: Object.keys(ops.warmPreviews).length };
 }
 
 function buildEmailMatchIndex(store) {
@@ -767,7 +809,7 @@ function buildEmailMatchIndex(store) {
       byEmail.set(lem, { entityType: 'lead', clientSlug: null, leadId: ld.id, name: ld.business || ld.name || lem });
     }
   }
-  const warm = loadWarmPreviewsSafe();
+  const warm = loadWarmPreviewsSafe(store);
   for (const [wslug, wl] of Object.entries(warm)) {
     const wem = extractAddrLower(wl?.recipient);
     if (wem && !byEmail.has(wem)) {
@@ -1301,7 +1343,7 @@ async function getPcStatus({ store, allowLocalProbe = false }) {
 }
 
 // ============================================================================
-// 5. GOOGLE PERFORMANCE — STRICTLY SEPARATE GSC, GA4, AND GBP PANELS
+// 5. GOOGLE PERFORMANCE - STRICTLY SEPARATE GSC, GA4, AND GBP PANELS
 // ============================================================================
 
 async function buildGooglePerformance({ store, env = process.env, property = 'rivvak.com', range = '30d', refresh = false, fetchImpl = globalThis.fetch, cache = new Map(), fetchLiveGa4Overview, fetchLiveGscOverview }) {
@@ -1481,7 +1523,7 @@ async function buildGooglePerformance({ store, env = process.env, property = 'ri
       ga4: ga4Panel,
       gbp: gbpPanel,
     },
-    mergedScorePolicy: 'DISABLED — GSC, GA4, and GBP are displayed strictly as separate verified panels.',
+    mergedScorePolicy: 'DISABLED - GSC, GA4, and GBP are displayed strictly as separate verified panels.',
     releaseAnnotations: annotations,
     timestamp: nowIso(),
   };
@@ -1580,7 +1622,7 @@ function decideApproval(store, requestIdRaw, opts = {}) {
     channel,
     action: 'approval_executed',
     target: requestId,
-    summary: `${approval.title} — approved & executed once via ${channel}`,
+    summary: `${approval.title} - approved & executed once via ${channel}`,
     metadata: { sourceEventId: sourceEventId || null },
   });
   return { ok: true, idempotent: false, executedNow: true, approval };
@@ -1629,7 +1671,7 @@ async function executeDiscordOpsCommand({ store, env = process.env, messageId = 
     }
   } else if (verb === 'LEAD') {
     const q = arg.toLowerCase();
-    const warm = loadWarmPreviewsSafe();
+    const warm = loadWarmPreviewsSafe(store);
     const warmMatch = Object.entries(warm).find(
       ([slug, wl]) => slug.toLowerCase().includes(q) || String(wl?.business_name || '').toLowerCase().includes(q)
     );
@@ -1675,7 +1717,7 @@ async function executeDiscordOpsCommand({ store, env = process.env, messageId = 
       });
       reply = dec.ok
         ? (dec.idempotent
-            ? `APPROVE ${arg}: already ${dec.approval.status} (idempotent — not executed twice).`
+            ? `APPROVE ${arg}: already ${dec.approval.status} (idempotent - not executed twice).`
             : `APPROVE ${arg}: approved & executed once via Discord.`)
         : `APPROVE ${arg} failed: ${dec.error}`;
       data = dec;
@@ -1830,17 +1872,30 @@ function buildIntegrationConnectionMatrix(store, env = process.env) {
   ];
 }
 
+function normalizeReviewLookupUrl(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    return `${u.origin}${u.pathname}`.replace(/\/+$/, '').toLowerCase();
+  } catch (_) {
+    return String(raw || '').trim().toLowerCase();
+  }
+}
+
 function buildDemoLibrary(store) {
   const ops = ensureOpsStore(store);
   const reviewByUrl = new Map();
   for (const r of ops.reviews) {
-    if (r && r.url && !reviewByUrl.has(r.url.toLowerCase())) {
-      reviewByUrl.set(r.url.toLowerCase(), r);
+    if (r && r.url) {
+      const exactKey = r.url.toLowerCase();
+      const normKey = normalizeReviewLookupUrl(r.url);
+      if (!reviewByUrl.has(exactKey)) reviewByUrl.set(exactKey, r);
+      if (!reviewByUrl.has(normKey)) reviewByUrl.set(normKey, r);
     }
   }
+  const findReview = (url) => reviewByUrl.get(url.toLowerCase()) || reviewByUrl.get(normalizeReviewLookupUrl(url)) || null;
   const items = [];
   for (const d of FLAGSHIP_DEMOS) {
-    const rev = reviewByUrl.get(d.url.toLowerCase()) || null;
+    const rev = findReview(d.url);
     items.push({
       ...d,
       shareReady: rev ? Boolean(rev.shareReady) : false,
@@ -1851,10 +1906,10 @@ function buildDemoLibrary(store) {
       lastReview: rev ? { status: rev.status, httpStatus: rev.httpStatus, issueCount: rev.issueCount, checkedAt: rev.checkedAt } : null,
     });
   }
-  const warm = loadWarmPreviewsSafe();
+  const warm = loadWarmPreviewsSafe(store);
   for (const [slug, wl] of Object.entries(warm)) {
     const url = String(wl.demo_url || `https://rivvak.com/demo/${slug}?clean=1`);
-    const rev = reviewByUrl.get(url.toLowerCase()) || null;
+    const rev = findReview(url);
     items.push({
       id: `warm-${slug}`,
       label: wl.business_name || slug,
@@ -1879,7 +1934,7 @@ function buildDemoLibrary(store) {
 function buildLeadsPipeline(store) {
   const ops = ensureOpsStore(store);
   const dncSet = new Set((ops.dncList || []).map((x) => String(x).toLowerCase()));
-  const warm = loadWarmPreviewsSafe();
+  const warm = loadWarmPreviewsSafe(store);
   const rows = [];
 
   for (const ld of store.publicLeads || []) {
@@ -2084,7 +2139,7 @@ function buildOpsDashboardPayload({ store, env = process.env }) {
       dailySchedule: '08:00 America/New_York (Windows User Task: RivvakDailyOps)',
       discordCommands: ['STATUS', 'TODAY', 'CLIENT [name]', 'LEAD [name]', 'REVIEW [site]', 'PAUSE', 'RESUME', 'STOP', 'APPROVE [id]'],
       safetyBoundaries: [
-        'Pause/Stop only suspends background ops jobs — live customer overlays, lead intake, and webhooks never stop.',
+        'Pause/Stop only suspends background ops jobs - live customer overlays, lead intake, and webhooks never stop.',
         'No raw secrets in HTML, docs, or Git.',
         'Missing Google/Vapi/Email connections never render as fake 0 metrics.',
         'LOCAL previews are never marked Share-ready.',
@@ -2150,4 +2205,5 @@ module.exports = {
   executeDiscordOpsCommand,
   buildIntegrationConnectionMatrix,
   buildOpsDashboardPayload,
+  syncWarmPreviews,
 };
