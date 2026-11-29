@@ -2478,6 +2478,366 @@ async function runTests() {
         assert.strictEqual(finalSync.data.client.onboarding.strategyCall.status, 'scheduled');
         assert.strictEqual(finalSync.data.client.onboarding.launchedAt, '2026-12-05T15:00:00.000Z');
       }),
+
+      check('31. [FIXTURE] Vapi active-to-ended webhook, duplicate event dedup, stale reconciliation & honest audio note', async () => {
+        // Active webhook event
+        const r1 = await jsonReq(baseUrl, '/webhooks/vapi', {
+          method: 'POST',
+          body: {
+            eventId: 'evt-start-1',
+            message: {
+              type: 'status-update',
+              status: 'in-progress',
+              call: { id: 'call_sec05_1', assistantId: 'asst_1', recordingEnabled: false, customer: { number: '+15615550101' } },
+              assistant: { id: 'asst_1', name: 'Al - Rivvak Sales', recordingEnabled: false },
+            },
+          },
+        });
+        assert.strictEqual(r1.status, 200);
+        assert.strictEqual(r1.data.deduped, false);
+        assert.strictEqual(r1.data.status, 'active');
+        assert.strictEqual(r1.data.call.audioMonitoringNote, 'Live call status available; audio monitoring not configured');
+
+        // Duplicate identical webhook event -> deduped=true
+        const rDup = await jsonReq(baseUrl, '/webhooks/vapi', {
+          method: 'POST',
+          body: {
+            eventId: 'evt-start-1',
+            message: {
+              type: 'status-update',
+              status: 'in-progress',
+              call: { id: 'call_sec05_1', assistantId: 'asst_1', recordingEnabled: false },
+            },
+          },
+        });
+        assert.strictEqual(rDup.status, 200);
+        assert.strictEqual(rDup.data.deduped, true);
+
+        // Transition to ended (completed)
+        const rEnd = await jsonReq(baseUrl, '/webhooks/vapi', {
+          method: 'POST',
+          body: {
+            eventId: 'evt-end-1',
+            message: {
+              type: 'end-of-call-report',
+              endedReason: 'customer-ended-call',
+              summary: 'Prospect requested 72-hour preview link.',
+              call: { id: 'call_sec05_1', status: 'ended', recordingEnabled: false },
+            },
+          },
+        });
+        assert.strictEqual(rEnd.status, 200);
+        assert.strictEqual(rEnd.data.status, 'completed');
+
+        // Out-of-order late "in-progress" webhook MUST NOT revert terminal call back to active
+        const rLate = await jsonReq(baseUrl, '/webhooks/vapi', {
+          method: 'POST',
+          body: {
+            eventId: 'evt-late-2',
+            message: {
+              type: 'status-update',
+              status: 'in-progress',
+              call: { id: 'call_sec05_1' },
+            },
+          },
+        });
+        assert.strictEqual(rLate.status, 200);
+        assert.strictEqual(rLate.data.status, 'completed');
+
+        // Verify GET /api/admin/vapi/calls returns reconciled state + honest audio note
+        const listRes = await jsonReq(baseUrl, '/api/admin/vapi/calls', { token: 'Jh22mp21??.' });
+        assert.strictEqual(listRes.status, 200);
+        assert.strictEqual(listRes.data.audioMonitoringNote, 'Live call status available; audio monitoring not configured');
+        const found = listRes.data.calls.find((c) => c.callId === 'call_sec05_1');
+        assert.ok(found && found.status === 'completed');
+      }),
+
+      check('32. [FIXTURE] Email communications dedup by provider+eventId, status buckets & Unmatched Review bucket', async () => {
+        const events = [
+          { folder: 'Sent', messageId: '<m-sent-1@rivvak.com>', from: 'connect@rivvak.com', to: 'cligozio@me.com', subject: 'Official Launch Update', date: '2026-11-28T14:00:00Z' },
+          { folder: 'INBOX', messageId: '<m-reply-1@me.com>', inReplyTo: '<m-sent-1@rivvak.com>', from: 'cligozio@me.com', to: 'connect@rivvak.com', subject: 'Re: Official Launch Update', date: '2026-11-28T15:00:00Z' },
+          { folder: 'INBOX', messageId: '<m-bounce-1@mail.example>', from: 'MAILER-DAEMON@privateemail.com', to: 'connect@rivvak.com', subject: 'Undeliverable: Preview', date: '2026-11-28T15:10:00Z' },
+          { folder: 'INBOX', messageId: '<m-unknown-1@stranger.org>', from: 'mystery@stranger.org', to: 'connect@rivvak.com', subject: 'Random Inquiry', date: '2026-11-28T15:20:00Z' },
+        ];
+        const imp1 = await jsonReq(baseUrl, '/api/admin/communications/import', {
+          method: 'POST',
+          token: 'Jh22mp21??.',
+          body: { provider: 'privateemail', events },
+        });
+        assert.strictEqual(imp1.status, 200);
+        assert.strictEqual(imp1.data.inserted, 4);
+        assert.strictEqual(imp1.data.deduped, 0);
+
+        // Re-importing identical events must deduplicate 100%
+        const imp2 = await jsonReq(baseUrl, '/api/admin/communications/import', {
+          method: 'POST',
+          token: 'Jh22mp21??.',
+          body: { provider: 'privateemail', events },
+        });
+        assert.strictEqual(imp2.status, 200);
+        assert.strictEqual(imp2.data.inserted, 0);
+        assert.strictEqual(imp2.data.deduped, 4);
+
+        const comms = await jsonReq(baseUrl, '/api/admin/communications', { token: 'Jh22mp21??.' });
+        assert.strictEqual(comms.status, 200);
+        assert.ok(comms.data.email.countsByStatus.in_sent >= 1);
+        assert.ok(comms.data.email.countsByStatus.replied >= 1);
+        assert.ok(comms.data.email.countsByStatus.bounced >= 1);
+        assert.ok(comms.data.email.unmatched.some((u) => u.counterparty === 'mystery@stranger.org'));
+      }),
+
+      check('33. [FIXTURE] Provider disconnect -> cached fallback -> reconnect recovery (Vapi + IMAP)', async () => {
+        let vapiOnline = false;
+        let imapOnline = false;
+        const mockFetch = async (u) => {
+          if (String(u).startsWith('https://api.vapi.ai/call')) {
+            if (!vapiOnline) throw new Error('Simulated Vapi outage');
+            return {
+              ok: true,
+              status: 200,
+              json: async () => [{ id: 'call_recov_1', status: 'ended', endedReason: 'assistant-ended-call', recordingEnabled: false, createdAt: '2026-11-29T01:00:00Z' }],
+              text: async () => '',
+            };
+          }
+          if (String(u).startsWith('https://api.vapi.ai/assistant')) {
+            return { ok: true, status: 200, json: async () => [{ id: 'a1', name: 'Al', recordingEnabled: false }] };
+          }
+          return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+        };
+        const mockImap = async () => {
+          if (!imapOnline) throw new Error('Simulated IMAP disconnect');
+          return {
+            ok: true,
+            mode: 'live_imap',
+            folders: {
+              INBOX: { ok: true, total: 1, messages: [{ uid: 10, folder: 'INBOX', from: 'cligozio@me.com', to: 'connect@rivvak.com', subject: 'Re: Reconnect test', messageId: '<recov-1@me.com>', inReplyTo: '<orig>' }] },
+              Sent: { ok: true, total: 1, messages: [{ uid: 20, folder: 'Sent', from: 'connect@rivvak.com', to: 'cligozio@me.com', subject: 'Reconnect test', messageId: '<orig>' }] },
+            },
+          };
+        };
+
+        const isoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rivvak-recov-'));
+        const isoInst = await startServer({
+          port: 0,
+          host: '127.0.0.1',
+          storePath: path.join(isoDir, 'store.json'),
+          env: {
+            ...process.env,
+            DATABASE_URL: '',
+            ADMIN_PASSCODE: 'RECOV-PASS',
+            VAPI_API_KEY: 'fixture_vapi_key',
+            IMAP_HOST: 'mail.example.test',
+            IMAP_USER: 'connect@rivvak.com',
+            IMAP_PASS: 'fixture_pass',
+          },
+          fetchImpl: mockFetch,
+          imapFoldersFetcher: mockImap,
+          enableScheduler: false,
+        });
+        try {
+          // Disconnected state reports DISCONNECTED honestly
+          const vDown = await jsonReq(isoInst.url, '/api/admin/vapi/calls', { token: 'RECOV-PASS' });
+          assert.strictEqual(vDown.data.connected, false);
+          assert.strictEqual(vDown.data.status, 'DISCONNECTED');
+          const eDown = await jsonReq(isoInst.url, '/api/admin/communications?refresh=1', { token: 'RECOV-PASS' });
+          assert.strictEqual(eDown.data.email.connected, false);
+          assert.strictEqual(eDown.data.email.status, 'DISCONNECTED');
+
+          // Reconnect -> recovers cleanly to CONNECTED
+          vapiOnline = true;
+          imapOnline = true;
+          const vUp = await jsonReq(isoInst.url, '/api/admin/vapi/calls', { token: 'RECOV-PASS' });
+          assert.strictEqual(vUp.data.connected, true);
+          assert.strictEqual(vUp.data.status, 'CONNECTED');
+          assert.ok(vUp.data.calls.some((c) => c.callId === 'call_recov_1'));
+          const eUp = await jsonReq(isoInst.url, '/api/admin/communications?refresh=1', { token: 'RECOV-PASS' });
+          assert.strictEqual(eUp.data.email.connected, true);
+          assert.strictEqual(eUp.data.email.status, 'CONNECTED');
+        } finally {
+          await isoInst.stop();
+          fs.rmSync(isoDir, { recursive: true, force: true });
+        }
+      }),
+
+      check('34. [FIXTURE] Allowlisted job queue pause/resume/cancel/retry + live customer overlay stays online when paused', async () => {
+        // Reject non-allowlisted arbitrary shell command
+        const badJob = await jsonReq(baseUrl, '/api/admin/jobs', {
+          method: 'POST',
+          token: 'Jh22mp21??.',
+          body: { type: 'shell_exec', property: 'rm -rf' },
+        });
+        assert.strictEqual(badJob.status, 400);
+
+        // Create allowlisted job
+        const goodJob = await jsonReq(baseUrl, '/api/admin/jobs', {
+          method: 'POST',
+          token: 'Jh22mp21??.',
+          body: { type: 'run_review', property: 'https://rivvak.com/demo/gym', clientSlug: 'clean-results' },
+        });
+        assert.strictEqual(goodJob.status, 201);
+        const jobId = goodJob.data.job.id;
+
+        // Pause entire background queue -> job pauses, live customer overlay still returns 200!
+        const pauseRes = await jsonReq(baseUrl, '/api/admin/jobs/queue-control', {
+          method: 'POST',
+          token: 'Jh22mp21??.',
+          body: { paused: true, reason: 'Operator maintenance' },
+        });
+        assert.strictEqual(pauseRes.status, 200);
+        assert.strictEqual(pauseRes.data.queuePaused, true);
+        const overlayCheck = await fetch(`${baseUrl}/api/client/carleen-ligozio/overlay.js`);
+        assert.strictEqual(overlayCheck.status, 200);
+
+        // Resume queue + individual job retry/cancel
+        const resumeRes = await jsonReq(baseUrl, '/api/admin/jobs/queue-control', {
+          method: 'POST',
+          token: 'Jh22mp21??.',
+          body: { paused: false },
+        });
+        assert.strictEqual(resumeRes.data.queuePaused, false);
+        const retryRes = await jsonReq(baseUrl, `/api/admin/jobs/${jobId}/retry`, { method: 'POST', token: 'Jh22mp21??.', body: {} });
+        assert.strictEqual(retryRes.status, 200);
+        assert.strictEqual(retryRes.data.job.retries, 1);
+        const cancelRes = await jsonReq(baseUrl, `/api/admin/jobs/${jobId}/cancel`, { method: 'POST', token: 'Jh22mp21??.', body: {} });
+        assert.strictEqual(cancelRes.status, 200);
+        assert.strictEqual(cancelRes.data.job.status, 'cancelled');
+      }),
+
+      check('35. [FIXTURE] Open demo from client record + Site Reviewer 390/768/1440 + baseline diff + LOCAL never share-ready', async () => {
+        const dash = await jsonReq(baseUrl, '/api/admin/ops/dashboard', { token: 'Jh22mp21??.' });
+        assert.strictEqual(dash.status, 200);
+        const cr = dash.data.clients.find((c) => c.slug === 'clean-results');
+        assert.ok(cr && cr.demoUrl === 'https://rivvak.com/demo/gym');
+
+        // Localhost preview MUST NEVER be marked shareReady
+        const localRev = await jsonReq(baseUrl, '/api/admin/reviews/run', {
+          method: 'POST',
+          token: 'Jh22mp21??.',
+          body: { url: `${baseUrl}/ops`, label: 'Local Ops Preview' },
+        });
+        assert.strictEqual(localRev.status, 200);
+        assert.strictEqual(localRev.data.environment, 'LOCAL');
+        assert.strictEqual(localRev.data.shareReady, false);
+        assert.strictEqual(localRev.data.viewports.length, 3);
+
+        // Second run compares cleanly against stored baseline
+        const localRev2 = await jsonReq(baseUrl, '/api/admin/reviews/run', {
+          method: 'POST',
+          token: 'Jh22mp21??.',
+          body: { url: `${baseUrl}/ops`, label: 'Local Ops Preview' },
+        });
+        assert.strictEqual(localRev2.data.baselineComparison.hasBaseline, true);
+        assert.strictEqual(localRev2.data.baselineComparison.newIssueCount, 0);
+      }),
+
+      check('36. [FIXTURE] Google Performance property switch: separate GSC, GA4, GBP panels (never merged; missing != 0 clicks)', async () => {
+        const gRivvak = await jsonReq(baseUrl, '/api/admin/google-performance?property=rivvak.com&range=30d', { token: 'Jh22mp21??.' });
+        assert.strictEqual(gRivvak.status, 200);
+        assert.ok(gRivvak.data.panels.gsc && gRivvak.data.panels.ga4 && gRivvak.data.panels.gbp);
+        assert.ok(String(gRivvak.data.mergedScorePolicy).includes('DISABLED'));
+
+        const gClient = await jsonReq(baseUrl, '/api/admin/google-performance?property=clean-results&range=7d', { token: 'Jh22mp21??.' });
+        assert.strictEqual(gClient.status, 200);
+        assert.strictEqual(gClient.data.property, 'clean-results');
+        assert.strictEqual(gClient.data.panels.gsc.status, 'UNLINKED PROPERTY');
+        assert.strictEqual(gClient.data.panels.gsc.metrics, null);
+        assert.strictEqual(gClient.data.panels.ga4.status, 'UNLINKED PROPERTY');
+        assert.strictEqual(gClient.data.panels.gbp.status, 'UNLINKED PROPERTY');
+      }),
+
+      check('37. [FIXTURE] Strict 403 cross-client isolation across all new ops endpoints & zero secret exposure in GET /ops', async () => {
+        const clientTok = 'CLEAN-2026';
+        for (const ep of [
+          '/api/admin/ops/dashboard',
+          '/api/admin/vapi/calls',
+          '/api/admin/communications',
+          '/api/admin/jobs',
+          '/api/admin/reviews',
+          '/api/admin/pc-status',
+          '/api/admin/google-performance',
+          '/api/admin/approvals',
+        ]) {
+          const res = await jsonReq(baseUrl, ep, { token: clientTok });
+          assert.strictEqual(res.status, 403, `Expected 403 for client token on ${ep}, got ${res.status}`);
+        }
+        const opsPage = await fetch(`${baseUrl}/ops`);
+        assert.strictEqual(opsPage.status, 200);
+        const html = await opsPage.text();
+        assert.ok(html.includes('Rivvak Operations Command'));
+        assert.ok(!html.includes('Jh22mp21'), 'Admin passcode MUST NOT appear in /ops HTML');
+      }),
+
+      check('38. [FIXTURE] Idempotent shared Approval Ledger (Dashboard + Discord APPROVE <id> never double-executes)', async () => {
+        const reqRes = await jsonReq(baseUrl, '/api/admin/approvals', {
+          method: 'POST',
+          token: 'Jh22mp21??.',
+          body: {
+            requestId: 'APR-TEST01',
+            title: 'Deploy Blue Diamond Pools Preview',
+            property: 'blue-diamond-pools',
+            changeSummary: 'Promote verified preview after QA',
+            why: 'Owner approved release',
+            cost: '$0',
+            rollback: 'Revert Shopify section',
+          },
+        });
+        assert.strictEqual(reqRes.status, 201);
+        assert.strictEqual(reqRes.data.approval.status, 'pending');
+
+        // Non-owner Discord command must be rejected (403)
+        const unauthCmd = await jsonReq(baseUrl, '/api/admin/discord/command', {
+          method: 'POST',
+          token: 'Jh22mp21??.',
+          body: { messageId: 'disc_unauth_1', authorId: 'stranger', isVerifiedOwner: false, commandText: 'APPROVE APR-TEST01' },
+        });
+        assert.strictEqual(unauthCmd.status, 403);
+
+        // Owner approves via Discord first
+        const discApprove = await jsonReq(baseUrl, '/api/admin/discord/command', {
+          method: 'POST',
+          token: 'Jh22mp21??.',
+          body: { messageId: 'disc_msg_9001', authorId: 'mason', isVerifiedOwner: true, commandText: 'APPROVE APR-TEST01' },
+        });
+        assert.strictEqual(discApprove.status, 200);
+        assert.strictEqual(discApprove.data.data.executedNow, true);
+        assert.strictEqual(discApprove.data.data.approval.executionCount, 1);
+
+        // Replaying same Discord message ID -> deduped
+        const discReplay = await jsonReq(baseUrl, '/api/admin/discord/command', {
+          method: 'POST',
+          token: 'Jh22mp21??.',
+          body: { messageId: 'disc_msg_9001', authorId: 'mason', isVerifiedOwner: true, commandText: 'APPROVE APR-TEST01' },
+        });
+        assert.strictEqual(discReplay.data.deduped, true);
+
+        // Clicking Approve in Dashboard afterwards MUST be idempotent (executionCount stays 1!)
+        const dashApprove = await jsonReq(baseUrl, '/api/admin/approvals/APR-TEST01/decide', {
+          method: 'POST',
+          token: 'Jh22mp21??.',
+          body: { decision: 'approve', actor: 'owner', channel: 'dashboard' },
+        });
+        assert.strictEqual(dashApprove.status, 200);
+        assert.strictEqual(dashApprove.data.idempotent, true);
+        assert.strictEqual(dashApprove.data.executedNow, false);
+        assert.strictEqual(dashApprove.data.approval.executionCount, 1);
+
+        // Verify Discord STATUS, TODAY, CLIENT, PAUSE, RESUME commands
+        for (const [id, cmd] of [
+          ['disc_s1', 'STATUS'],
+          ['disc_t1', 'TODAY'],
+          ['disc_c1', 'CLIENT clean-results'],
+          ['disc_p1', 'PAUSE'],
+          ['disc_r1', 'RESUME'],
+        ]) {
+          const r = await jsonReq(baseUrl, '/api/admin/discord/command', {
+            method: 'POST',
+            token: 'Jh22mp21??.',
+            body: { messageId: id, authorId: 'mason', isVerifiedOwner: true, commandText: cmd },
+          });
+          assert.strictEqual(r.status, 200);
+          assert.ok(r.data.reply && r.data.reply.length > 5);
+        }
+      }),
     ];
 
     for (const run of suites) {

@@ -22,6 +22,8 @@ const url = require('url');
 const querystring = require('querystring');
 const tls = require('tls');
 const net = require('net');
+const opsEngine = require('./ops-engine');
+const opsUi = require('./ops-ui');
 
 const SERVICE_NAME = 'rivvak-automation-backend';
 const BRAND_NAME = 'Rivvak Media';
@@ -1753,6 +1755,7 @@ function normalizeStoreShape(parsed, env = process.env) {
   if (!parsed.version) {
     parsed.version = 2;
   }
+  opsEngine.ensureOpsStore(parsed);
   return parsed;
 }
 
@@ -6527,10 +6530,25 @@ function createServer(options = {}) {
             adminBackup: '/api/admin/backup',
             adminRestore: '/api/admin/restore',
             stripeWebhook: '/webhooks/stripe',
+            vapiWebhook: '/webhooks/vapi',
+            opsDashboard: '/ops',
+            adminOpsDashboard: '/api/admin/ops/dashboard',
+            adminVapiCalls: '/api/admin/vapi/calls',
+            adminCommunications: '/api/admin/communications',
+            adminJobs: '/api/admin/jobs',
+            adminReviews: '/api/admin/reviews/run',
+            adminPcStatus: '/api/admin/pc-status',
+            adminGooglePerformance: '/api/admin/google-performance',
+            adminApprovals: '/api/admin/approvals',
             overlay: '/overlay.js',
           },
           timestamp: new Date().toISOString(),
         });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/ops') {
+        sendHtml(res, 200, opsUi.renderOpsDashboardHtml());
         return;
       }
 
@@ -7118,6 +7136,27 @@ function createServer(options = {}) {
         return;
       }
 
+      // Inbound Vapi Voice AI Webhook (POST /webhooks/vapi)
+      if (method === 'POST' && pathname === '/webhooks/vapi') {
+        const expectedSecret = String(env.VAPI_WEBHOOK_SECRET || '').trim();
+        if (expectedSecret) {
+          const provided = String(req.headers['x-vapi-secret'] || '').trim();
+          if (!safeEqualToken(provided, expectedSecret)) {
+            sendJson(res, 401, { ok: false, error: 'Invalid Vapi webhook secret' });
+            return;
+          }
+        }
+        const { data } = await readRequestBody(req);
+        const result = opsEngine.processVapiWebhook(store, data || {});
+        if (!result.ok) {
+          sendJson(res, 400, result);
+          return;
+        }
+        await saveStore(storePath, store, env);
+        sendJson(res, 200, result);
+        return;
+      }
+
       // --- Authenticated API Routes (/api/state, /api/admin/*, /api/client/*) ---
       if (!pathname.startsWith('/api/')) {
         sendJson(res, 404, { error: 'Not Found' });
@@ -7494,7 +7533,255 @@ function createServer(options = {}) {
 
         if (method === 'GET' && pathname === '/api/admin/integrations') {
           const report = buildIntegrationsStatus(env);
+          report.matrix = opsEngine.buildIntegrationConnectionMatrix(store, env);
           sendJson(res, 200, report);
+          return;
+        }
+
+        if (method === 'GET' && pathname === '/api/admin/ops/dashboard') {
+          const payload = opsEngine.buildOpsDashboardPayload({ store, env });
+          sendJson(res, 200, payload);
+          return;
+        }
+
+        if (method === 'GET' && pathname === '/api/admin/vapi/calls') {
+          const limit = queryParams.limit ? Number(queryParams.limit) : 25;
+          const staleMinutes = queryParams.staleMinutes ? Number(queryParams.staleMinutes) : 20;
+          const result = await opsEngine.reconcileVapiCalls({
+            store,
+            env,
+            fetchImpl,
+            limit,
+            staleMinutes,
+          });
+          await saveStore(storePath, store, env);
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (method === 'GET' && pathname === '/api/admin/communications') {
+          const refresh = queryParams.refresh === '1' || queryParams.refresh === 'true';
+          const limit = queryParams.limit ? Number(queryParams.limit) : 25;
+          let emailRes;
+          if (refresh || Object.keys(opsEngine.ensureOpsStore(store).emailRecords).length === 0) {
+            emailRes = await opsEngine.reconcileEmailCommunications({
+              store,
+              env,
+              limit,
+              imapFetcher: options.imapFoldersFetcher,
+              tlsOptions: options.imapTlsOptions,
+              connectFn: options.imapConnectFn,
+            });
+            await saveStore(storePath, store, env);
+          } else {
+            const ops = opsEngine.ensureOpsStore(store);
+            emailRes = opsEngine.buildOpsDashboardPayload({ store, env }).communications.email;
+            emailRes.lastSyncAt = ops.emailSync.lastSyncAt;
+          }
+          let vapiRes;
+          if (refresh) {
+            vapiRes = await opsEngine.reconcileVapiCalls({ store, env, fetchImpl, limit });
+            await saveStore(storePath, store, env);
+          } else {
+            vapiRes = opsEngine.buildOpsDashboardPayload({ store, env }).communications.vapi;
+          }
+          sendJson(res, 200, {
+            ok: true,
+            email: emailRes,
+            vapi: vapiRes,
+            unmatchedCount: emailRes.unmatchedCount || 0,
+            timestamp: new Date().toISOString(),
+          });
+          return;
+        }
+
+        if (method === 'POST' && pathname === '/api/admin/communications/import') {
+          const { data } = await readRequestBody(req);
+          const events = Array.isArray(data?.events) ? data.events : [];
+          const provider = String(data?.provider || 'privateemail');
+          const resIng = opsEngine.ingestEmailEvents(store, events, provider);
+          await saveStore(storePath, store, env);
+          sendJson(res, 200, { ok: true, ...resIng });
+          return;
+        }
+
+        if (method === 'GET' && pathname === '/api/admin/jobs') {
+          const ops = opsEngine.ensureOpsStore(store);
+          sendJson(res, 200, {
+            ok: true,
+            queuePaused: ops.queuePaused,
+            pausedAt: ops.pausedAt,
+            pausedBy: ops.pausedBy,
+            allowlistedTypes: Array.from(opsEngine.ALLOWLISTED_JOB_TYPES),
+            allowlistedActions: Array.from(opsEngine.ALLOWLISTED_JOB_ACTIONS),
+            jobs: ops.jobs,
+          });
+          return;
+        }
+
+        if (method === 'POST' && pathname === '/api/admin/jobs') {
+          const { data } = await readRequestBody(req);
+          const created = opsEngine.createAllowlistedJob(store, data || {}, 'owner');
+          if (!created.ok) {
+            sendJson(res, created.statusCode || 400, created);
+            return;
+          }
+          await saveStore(storePath, store, env);
+          sendJson(res, 201, created);
+          return;
+        }
+
+        if (method === 'POST' && pathname === '/api/admin/jobs/queue-control') {
+          const { data } = await readRequestBody(req);
+          const paused = Boolean(data?.paused);
+          const result = opsEngine.setQueuePaused(store, paused, data?.actor || 'owner', 'dashboard', data?.reason || '');
+          await saveStore(storePath, store, env);
+          sendJson(res, 200, result);
+          return;
+        }
+
+        const adminJobActionMatch = pathname.match(/^\/api\/admin\/jobs\/([a-zA-Z0-9_-]+)\/([a-zA-Z0-9_-]+)$/);
+        if (method === 'POST' && adminJobActionMatch) {
+          const [, jobId, action] = adminJobActionMatch;
+          const result = opsEngine.controlAllowlistedJob(store, jobId, action, 'owner');
+          if (!result.ok) {
+            sendJson(res, result.statusCode || 400, result);
+            return;
+          }
+          await saveStore(storePath, store, env);
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (method === 'GET' && pathname === '/api/admin/reviews') {
+          const ops = opsEngine.ensureOpsStore(store);
+          sendJson(res, 200, { ok: true, total: ops.reviews.length, reviews: ops.reviews });
+          return;
+        }
+
+        if (method === 'POST' && pathname === '/api/admin/reviews/run') {
+          const { data } = await readRequestBody(req);
+          const targetUrl = String(data?.url || '').trim();
+          if (!targetUrl) {
+            sendJson(res, 400, { ok: false, error: 'Missing required "url" field' });
+            return;
+          }
+          const review = await opsEngine.runSiteReview({
+            store,
+            url: targetUrl,
+            label: String(data?.label || ''),
+            preferPython: Boolean(data?.preferPython),
+            fetchImpl,
+            actor: 'owner',
+          });
+          if (!review || !review.ok) {
+            sendJson(res, 400, review || { ok: false, error: 'Review failed' });
+            return;
+          }
+          await saveStore(storePath, store, env);
+          sendJson(res, 200, review);
+          return;
+        }
+
+        if (method === 'GET' && pathname === '/api/admin/pc-status') {
+          const allowLocal = queryParams.local === '1' || env.NODE_ENV !== 'production';
+          const pc = await opsEngine.getPcStatus({ store, allowLocalProbe: allowLocal });
+          if (pc && pc.capturedAt) {
+            await saveStore(storePath, store, env);
+          }
+          sendJson(res, 200, pc);
+          return;
+        }
+
+        if (method === 'POST' && pathname === '/api/admin/pc-status/heartbeat') {
+          const { data } = await readRequestBody(req);
+          if (!data || typeof data !== 'object' || data.privacyScope !== 'hardware_and_rivvak_jobs_only') {
+            sendJson(res, 400, { ok: false, error: 'Invalid PC telemetry payload (must declare hardware_and_rivvak_jobs_only)' });
+            return;
+          }
+          const ops = opsEngine.ensureOpsStore(store);
+          ops.pcStatus = {
+            source: 'rivvak_pc_agent',
+            privacyScope: 'hardware_and_rivvak_jobs_only',
+            host: data.host || {},
+            cpu: data.cpu || {},
+            ram: data.ram || {},
+            disk: data.disk || {},
+            gpu: data.gpu || { available: false, gpus: [] },
+            rivvakJobs: Array.isArray(data.rivvakJobs) ? data.rivvakJobs.slice(0, 30) : [],
+            rivvakJobCount: Number(data.rivvakJobCount || 0),
+            dailyDaemon: data.dailyDaemon || {},
+            capturedAt: data.capturedAt || new Date().toISOString(),
+          };
+          await saveStore(storePath, store, env);
+          sendJson(res, 200, { ok: true, receivedAt: new Date().toISOString() });
+          return;
+        }
+
+        if (method === 'GET' && pathname === '/api/admin/google-performance') {
+          const property = String(queryParams.property || 'rivvak.com').trim();
+          const range = String(queryParams.range || '30d').trim();
+          const refresh = queryParams.refresh === '1' || queryParams.refresh === 'true';
+          const perf = await opsEngine.buildGooglePerformance({
+            store,
+            env,
+            property,
+            range,
+            refresh,
+            fetchImpl,
+            cache: analyticsCache,
+            fetchLiveGa4Overview,
+            fetchLiveGscOverview,
+          });
+          sendJson(res, 200, perf);
+          return;
+        }
+
+        if (method === 'GET' && pathname === '/api/admin/approvals') {
+          const ops = opsEngine.ensureOpsStore(store);
+          sendJson(res, 200, { ok: true, approvals: ops.approvals, auditLog: ops.auditLog });
+          return;
+        }
+
+        if (method === 'POST' && pathname === '/api/admin/approvals') {
+          const { data } = await readRequestBody(req);
+          const created = opsEngine.createApprovalRequest(store, data || {}, 'owner');
+          await saveStore(storePath, store, env);
+          sendJson(res, created.idempotent ? 200 : 201, created);
+          return;
+        }
+
+        const adminApprovalDecideMatch = pathname.match(/^\/api\/admin\/approvals\/([a-zA-Z0-9_-]+)\/decide$/);
+        if (method === 'POST' && adminApprovalDecideMatch) {
+          const requestId = adminApprovalDecideMatch[1];
+          const { data } = await readRequestBody(req);
+          const result = opsEngine.decideApproval(store, requestId, data || {});
+          if (!result.ok) {
+            sendJson(res, result.statusCode || 400, result);
+            return;
+          }
+          await saveStore(storePath, store, env);
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (method === 'POST' && pathname === '/api/admin/discord/command') {
+          const { data } = await readRequestBody(req);
+          const result = await opsEngine.executeDiscordOpsCommand({
+            store,
+            env,
+            messageId: data?.messageId,
+            authorId: data?.authorId,
+            isVerifiedOwner: Boolean(data?.isVerifiedOwner),
+            commandText: data?.commandText,
+            fetchImpl,
+          });
+          if (!result.ok) {
+            sendJson(res, result.statusCode || 403, result);
+            return;
+          }
+          await saveStore(storePath, store, env);
+          sendJson(res, 200, result);
           return;
         }
 
