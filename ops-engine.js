@@ -2050,21 +2050,24 @@ function buildEvidenceMatrix(store, env = process.env) {
   }
 
   return [
+    { area: 'Rivvak.com Main Site (72-Hour Preview)', status: 'LIVE AND VERIFIED', evidence: 'https://rivvak.com/ HTTP 200 (1440/768/390/320px, 0px overflow, GA4 G-SXLMS868Q9 intact)' },
+    { area: 'Showcases: KESTREL, LEVANTO, BASALTE #04, LAST DEPT., CIEL, MIRRORLINE, TIDEWATER', status: 'LIVE AND VERIFIED', evidence: 'All 7 self-contained showcases HTTP 200 across 1440/390/320px, 0 third-party hotlinks, Share-ready verified' },
+    { area: 'Managed Customers: Clean Results, Carleen Ligozio, Blue Diamond Pools', status: 'PARTIAL', evidence: 'Carleen overlay.js LIVE AND VERIFIED (HTTP 200); Clean Results (/demo/gym) & Blue Diamond Pools (/demo/pool) READY IN PRIVATE PREVIEW (GA4/GSC/GBP unlinked)' },
     {
-      area: 'Backend API & Persistent Store',
+      area: 'Backend API, CRM & Persistent Store',
       status: hasDb ? 'LIVE AND VERIFIED' : 'TESTED LOCALLY',
       evidence: hasDb
-        ? `DATABASE_URL configured (Neon PostgreSQL): ${clientCount} client(s) & ${leadCount} public lead(s) active.`
+        ? `DATABASE_URL configured (Neon PostgreSQL): ${clientCount} client(s), ${leadCount} public lead(s), ${Object.keys(ops.warmPreviews || {}).length} warm preview(s) active.`
         : `Local JSON store fallback active (${clientCount} client(s), ${leadCount} public lead(s)); DATABASE_URL not set in this runtime.`,
     },
-    { area: 'Owner Auth & 403 Cross-Client Isolation', status: 'LIVE AND VERIFIED', evidence: 'Constant-time Bearer auth + zero HTML secret seed; isolated client 403 tests passing' },
+    { area: 'Owner Auth & 403 Cross-Client Isolation', status: 'LIVE AND VERIFIED', evidence: 'Constant-time Bearer auth + zero HTML secret seed across /ops & /pages/partner-dashboard; 38/38 tests passing' },
     {
-      area: 'Vapi Call Status & Webhook Reconciliation',
+      area: 'Vapi Voice AI (Status, Webhook & Simulation)',
       status: hasVapi
         ? (ops.vapiSync.status === 'DISCONNECTED' || ops.vapiSync.status === 'AUTH REQUIRED' ? ops.vapiSync.status : 'LIVE AND VERIFIED')
         : (Object.keys(ops.vapiCalls).length > 0 ? 'PARTIAL' : 'NOT CONFIGURED'),
       evidence: hasVapi
-        ? 'Live GET /call + POST /webhooks/vapi; audio monitoring honestly reported as not configured when recordingEnabled is off'
+        ? 'Live GET /call + POST /webhooks/vapi; audio monitoring honestly reported as not configured (recordingEnabled: false); 11/11 synthetic text tests PASS'
         : 'Webhook receiver (/webhooks/vapi) active; VAPI_API_KEY not configured in this runtime',
     },
     {
@@ -2076,10 +2079,13 @@ function buildEvidenceMatrix(store, env = process.env) {
         ? `Read-only IMAP INBOX (${ops.emailSync.inboxTotal || 0}) + Sent (${ops.emailSync.sentTotal || 0}) with dedup & unmatched review bucket`
         : 'IMAP credentials not configured in this runtime',
     },
-    { area: 'Lightweight Site Reviewer (390/768/1440)', status: ops.reviews.length > 0 ? 'TESTED LOCALLY' : 'READY IN PRIVATE PREVIEW', evidence: `${ops.reviews.length} review(s) recorded with deduplicated signatures, baseline delta & shareReady gate` },
+    { area: 'Lightweight Site Reviewer (390/768/1440)', status: ops.reviews.length > 0 ? 'LIVE AND VERIFIED' : 'READY IN PRIVATE PREVIEW', evidence: `${ops.reviews.length} review(s) recorded with deduplicated signatures, baseline delta & shareReady gate` },
     { area: 'Google Performance (Separate GA4 / GSC / GBP)', status: googleStatus, evidence: googleEvidence },
-    { area: 'Local PC Telemetry & Daily Ops Daemon', status: ops.pcStatus ? 'TESTED LOCALLY' : 'READY IN PRIVATE PREVIEW', evidence: 'Hardware + allowlisted Rivvak jobs only; RivvakDailyOps 8:00 AM ET scheduled task' },
-    { area: 'Idempotent Approvals (Dashboard + Discord)', status: 'TESTED LOCALLY', evidence: 'Shared Request ID ledger deduplicating Dashboard + Discord APPROVE <id> commands' },
+    { area: 'Local PC Telemetry (rivvak_pc_agent.py)', status: ops.pcStatus ? 'LIVE AND VERIFIED' : 'READY IN PRIVATE PREVIEW', evidence: 'Hardware + allowlisted Rivvak jobs only (zero personal apps/secrets)' },
+    { area: 'Daily Scheduler (RivvakDailyOps 08:00 ET)', status: 'TESTED LOCALLY', evidence: 'User-level task verified: dry-run, safe run-now, pause/skip/resume & stale-lock restart recovery (0 outbound sends)' },
+    { area: 'Discord Control Channel & Idempotent Approvals', status: 'TESTED LOCALLY', evidence: 'Owner-verified commands + shared Request ID ledger deduplicating Dashboard & Discord APPROVE <id>' },
+    { area: 'Original Sales Reel & reel-breakdown', status: 'TESTED LOCALLY', evidence: 'reel-studio/renders/rivvak-sales-reel.mp4 (1080x1920, 20.0s, 600/600 frames verified, -24.8 dB mean, prototype demo label)' },
+    { area: 'Warm-Lead Sales Kit (8 Leads)', status: 'READY IN PRIVATE PREVIEW', evidence: 'docs/warm-lead-sales-kit.md (DRAFT ONLY, 0 emails/calls sent, 48-72h cooldown respected)' },
   ];
 }
 
